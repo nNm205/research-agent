@@ -1,0 +1,267 @@
+import re
+import requests
+import time
+import xml.etree.ElementTree as ET
+
+class ArxivResponseError(RuntimeError):
+    pass
+
+class PaperNotFoundError(RuntimeError):
+    pass
+
+class ArxivClient:
+    BASE_URL = "https://export.arxiv.org/api/query"
+    REQUEST_INTERVAL = 3.0
+    NAMESPACES = {
+        "atom": "http://www.w3.org/2005/Atom",
+        "arxiv": "http://arxiv.org/schemas/atom",
+        "opensearch": (
+            "http://a9.com/-/spec/opensearch/1.1/"
+        )
+    }
+    PAPER_ID_PATTERN = re.compile(
+        r"(?:\d{4}\.\d{4,5}|"
+        r"[a-zA-Z][a-zA-Z0-9.-]*/\d{7})"
+        r"(?:v[1-9]\d*)?"
+    )
+
+    def __init__(
+        self,
+        timeout: tuple[float, float] = (5, 30),
+        session: requests.Session | None = None
+    ):
+        self.timeout = timeout
+        self._owns_session = session is None
+        self.session = (
+            session if session is not None
+            else requests.Session()
+        )
+        self._last_request_finished_at = None
+
+    # ========================================================
+    # Resource Management
+    # ========================================================
+
+    def close(self) -> None:
+        if self._owns_session:
+            self.session.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.close()
+
+    # ========================================================
+    # Request Management
+    # ========================================================
+
+    def _wait_for_request_slot(self) -> None:
+        if self._last_request_finished_at is None:
+            return
+
+        elapsed = time.monotonic() - self._last_request_finished_at
+        remaining = 3.0 - elapsed
+
+        if remaining > 0:
+            time.sleep(remaining)
+
+    def _request(self, params: dict) -> bytes:
+        self._wait_for_request_slot()
+
+        try:
+            response = self.session.get(
+                self.BASE_URL,
+                params=params,
+                timeout=self.timeout,
+                allow_redirects=False
+            )
+
+            response.raise_for_status()
+
+            if response.status_code != 200:
+                raise ArxivResponseError(
+                    f"Unexpected HTTP status: {response.status_code}"
+                )
+
+            return response.content
+        
+        finally:
+            self._last_request_finished_at = time.monotonic()
+
+    # ========================================================
+    # Helper Methods
+    # ========================================================
+
+    @staticmethod
+    def _normalize_text(text: str) -> str:
+        return " ".join(text.split())
+
+    @classmethod
+    def _is_valid_paper_id(cls, paper_id: str) -> bool:
+        return bool(
+            cls.PAPER_ID_PATTERN.fullmatch(paper_id)
+        )
+
+    @staticmethod
+    def _matches_paper_id(
+        requested_id: str,
+        returned_id: str
+    ) -> bool:
+        # A versioned request must match exactly
+        if re.search(r"v\d+$", requested_id):
+            return requested_id == returned_id
+
+        # An unversioned request may return the latest available version.
+        base_id = re.sub(r"v\d+$", "", returned_id)
+
+        return requested_id == base_id
+
+    # ========================================================
+    # Response Parsing
+    # ========================================================
+
+    def _parse_papers(
+        self, 
+        xml_content: bytes
+    ) -> list[dict]:
+        try:
+            root = ET.fromstring(xml_content)
+        except ET.ParseError as e:
+            raise ArxivResponseError(
+                "Invalid XML response from arXiv"
+            ) from e
+
+        expected_root = f"{{{self.NAMESPACES['atom']}}}feed"
+
+        if root.tag != expected_root:
+            raise ArxivResponseError("Expected an Atom feed")
+
+        papers = []
+
+        for entry in root.findall("atom:entry", namespaces=self.NAMESPACES):
+            entry_id = entry.findtext("atom:id", default="", namespaces=self.NAMESPACES).strip()
+            title = entry.findtext("atom:title", default="", namespaces=self.NAMESPACES)
+            abstract = entry.findtext("atom:summary", default="", namespaces=self.NAMESPACES)
+
+            # arXiv may return an error entry in an Atom feed.
+            if "/api/errors" in entry_id:
+                raise ArxivResponseError(f"arXiv API error: {abstract}")
+
+            if "/abs/" not in entry_id:
+                raise ArxivResponseError("Invalid paper URL")
+
+            paper_id = entry_id.split("/abs/", 1)[1]
+
+            if not self._is_valid_paper_id(paper_id):
+                raise ArxivResponseError("Invalid returned paper ID")
+
+            if not title.strip():
+                raise ArxivResponseError("Paper title is missing")
+
+            authors = [
+                self._normalize_text(author.text or "")
+                for author in entry.findall("atom:author/atom:name", namespaces=self.NAMESPACES)
+                if (author.text or "").strip()
+            ]
+            published = entry.findtext("atom:published", default="", namespaces=self.NAMESPACES)
+            updated = entry.findtext("atom:updated", default="", namespaces=self.NAMESPACES)
+            categories = [
+                category.attrib["term"]
+                for category in entry.findall("atom:category", namespaces=self.NAMESPACES)
+                if "term" in category.attrib
+            ]
+            pdf_url = next(
+                (
+                    link.get("href")
+                    for link in entry.findall("atom:link", namespaces=self.NAMESPACES)
+                    if link.get("title") == "pdf"
+                ),
+                None
+            )
+            doi = entry.findtext("arxiv:doi", default=None, namespaces=self.NAMESPACES)
+
+            paper = {
+                "id": paper_id,
+                "source": "arxiv",
+                "title": self._normalize_text(title),
+                "authors": authors,
+                "abstract": self._normalize_text(abstract),
+                "published": published,
+                "updated": updated,
+                "categories": categories,
+                "url": entry_id,
+                "pdf_url": pdf_url,
+                "doi": doi
+            }
+
+            papers.append(paper)
+
+        return papers
+
+    # ========================================================
+    # Public API
+    # ========================================================
+
+    def search(
+        self,
+        query: str,
+        max_results: int = 5,
+        start: int = 0,
+        sort_by: str = "relevance",
+        sort_order: str = "descending"
+    ) -> list[dict]:
+        if not query.strip():
+            raise ValueError("Query must not be empty")
+
+        if not 1 <= max_results <= 100:
+            raise ValueError("max_results must be between 1 and 100")
+
+        if start < 0:
+            raise ValueError("start must not be negative")
+
+        if sort_by not in {"relevance", "lastUpdatedDate", "submittedDate"}:
+            raise ValueError("Invalid sort_by")
+
+        if sort_order not in {"ascending", "descending"}:
+            raise ValueError("Invalid sort_order")
+
+        params = {
+            "search_query": query.strip(),
+            "start": start,
+            "max_results": max_results,
+            "sortBy": sort_by,
+            "sortOrder": sort_order
+        }
+
+        xml_content = self._request(params)
+        return self._parse_papers(xml_content)
+
+    def get_paper(self, paper_id: str) -> dict:
+        paper_id = paper_id.strip()
+
+        if not self._is_valid_paper_id(paper_id):
+            raise ValueError("Invalid arXiv paper ID")
+
+        params = {
+            "id_list": paper_id,
+            "max_results": 1
+        }
+
+        xml_content = self._request(params)
+        papers = self._parse_papers(xml_content)
+
+        if not papers:
+            raise PaperNotFoundError(f"Paper '{paper_id}' not found")
+
+        paper = papers[0]
+
+        if len(papers) != 1:
+            raise ArxivResponseError("Expected exactly one paper")
+
+        if not self._matches_paper_id(paper_id, paper["id"]):
+            raise ArxivResponseError(
+                "Returned paper ID does not match requested ID"
+            )
+
+        return paper
