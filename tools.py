@@ -1,3 +1,8 @@
+import re
+
+from schemas import SearchPapersInput, GetPaperDetailsInput
+from tool_registry import Tool, ToolRegistry
+
 PAPERS = [
     {
         "id": "P001",
@@ -34,8 +39,14 @@ PAPERS = [
     }
 ]
 
+def normalize_text(text: str) -> str:
+    text = text.strip().lower()
+    text = re.sub(r"\bagents\b", "agent", text)
+
+    return " ".join(text.split())
+
 def search_papers(query: str) -> list[dict]:
-    query = query.strip().lower()
+    query = normalize_text(query)
 
     if not query:
         raise ValueError("Query must not be empty")
@@ -63,54 +74,60 @@ def get_paper_details(paper_id: str) -> dict:
 
     raise ValueError(f"Paper with ID '{paper_id}' not found")
 
+def build_tool_registry() -> ToolRegistry:
+    registry = ToolRegistry()
 
-TOOL_DEFINITIONS = [
-    {
-        "type": "function",
-        "name": "search_papers",
-        "description": (
-            "Search the local demo paper database by "
-            "research topic or title keyword. "
-            "Returns paper IDs, titles, and publication years. "
-            "Use this tool when the paper ID is unknown."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "query": {
-                    "type": "string",
-                    "description": (
-                        "Research topic or title keyword."
-                    )
-                }
-            },
-            "required": ["query"],
-            "additionalProperties": False
-        },
-        "strict": True
-    },
-    {
-        "type": "function",
-        "name": "get_paper_details",
-        "description": (
-            "Retrieve detailed information about a specific paper, "
-            "including its authors, abstract, topic, and year. "
-            "Use this tool when a valid paper ID is known."
-        ),
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "paper_id": {
-                    "type": "string",
-                    "description": (
-                        "The unique identifier of the paper, "
-                        "for example P001 or P002."
-                    )
-                }
-            },
-            "required": ["paper_id"],
-            "additionalProperties": False
-        },
-        "strict": True
-    }
-]
+    registry.register(
+        Tool(
+            name="search_papers",
+            description=(
+                "Search the demo paper database by topic "
+                "or title keyword. Returns paper IDs, "
+                "titles and publication years. "
+                "Use this tool when paper IDs are unknown."
+            ),
+            input_schema=SearchPapersInput,
+            handler=search_papers
+        )
+    )
+
+    registry.register(
+        Tool(
+            name="get_paper_details",
+            description=(
+                "Retrieve detailed information about a paper "
+                "by its ID, including authors and abstract. "
+                "Use this tool when the paper ID is known."
+            ),
+            input_schema=GetPaperDetailsInput,
+            handler=get_paper_details
+        )
+    )
+
+    return registry
+
+if __name__ == "__main__":
+    registry = build_tool_registry()
+
+    import json
+
+    print("=================== TEST 1 ====================")
+    print(json.dumps(registry.get_definitions(), indent=2))
+
+    print("=================== TEST 2 ====================")
+    print(registry.execute("search_papers", '{"query": "AI agents"}'))
+
+    print("=================== TEST 3 ====================")
+    print(registry.execute("get_paper_details", '{"paper_id": "P002"}'))
+
+    print("=================== TEST 4 ====================")
+    print(registry.execute("get_paper_details", '{"paper_id": 123}'))
+
+    print("=================== TEST 5 ====================")
+    print(registry.execute("get_paper_details", '{"paper_id": "P002", "extra": true}'))
+
+    print("=================== TEST 6 ====================")
+    print(registry.execute("unknown_tool", '{}'))
+
+    print("=================== TEST 7 ====================")
+    print(registry.execute("get_paper_details", '{"paper_id":'))
