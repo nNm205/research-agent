@@ -16,3 +16,8 @@ class GetPaperDetailsInput(ToolArguments):
     paper_id: str = Field(
         description="Unique paper ID, for example P001 or P002"
     )
+
+class ListPapersByYearInput(ToolArguments):
+    year: int = Field(
+        description="Publication year, for example 2025."
+    )

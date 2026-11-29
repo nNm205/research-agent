@@ -1,6 +1,10 @@
 import re
 
-from schemas import SearchPapersInput, GetPaperDetailsInput
+from schemas import (
+    SearchPapersInput, 
+    GetPaperDetailsInput,
+    ListPapersByYearInput
+)
 from tool_registry import Tool, ToolRegistry
 
 PAPERS = [
@@ -74,6 +78,17 @@ def get_paper_details(paper_id: str) -> dict:
 
     raise ValueError(f"Paper with ID '{paper_id}' not found")
 
+def list_papers_by_year(year: int) -> list[dict]:
+    return [
+        {
+            "id": paper["id"],
+            "title": paper["title"],
+            "year": paper["year"]
+        }
+        for paper in PAPERS
+        if paper["year"] == year
+    ]
+
 def build_tool_registry() -> ToolRegistry:
     registry = ToolRegistry()
 
@@ -104,30 +119,21 @@ def build_tool_registry() -> ToolRegistry:
         )
     )
 
+    registry.register(
+        Tool(
+            name="list_papers_by_year",
+            description=(
+                "List all papers published in a specific year "
+                "from the demo paper database. "
+                "Returns paper IDs, titles and publication years. "
+                "Use this tool when the user wants to find "
+                "papers by publication year. "
+                "Use get_paper_details afterward if authors "
+                "or abstracts are required."
+            ),
+            input_schema=ListPapersByYearInput,
+            handler=list_papers_by_year
+        )
+    )
+
     return registry
-
-if __name__ == "__main__":
-    registry = build_tool_registry()
-
-    import json
-
-    print("=================== TEST 1 ====================")
-    print(json.dumps(registry.get_definitions(), indent=2))
-
-    print("=================== TEST 2 ====================")
-    print(registry.execute("search_papers", '{"query": "AI agents"}'))
-
-    print("=================== TEST 3 ====================")
-    print(registry.execute("get_paper_details", '{"paper_id": "P002"}'))
-
-    print("=================== TEST 4 ====================")
-    print(registry.execute("get_paper_details", '{"paper_id": 123}'))
-
-    print("=================== TEST 5 ====================")
-    print(registry.execute("get_paper_details", '{"paper_id": "P002", "extra": true}'))
-
-    print("=================== TEST 6 ====================")
-    print(registry.execute("unknown_tool", '{}'))
-
-    print("=================== TEST 7 ====================")
-    print(registry.execute("get_paper_details", '{"paper_id":'))
