@@ -2,128 +2,63 @@ import os
 import json
 from dotenv import load_dotenv
 
-from openai import OpenAI
-
-from tools import (
-    TOOL_DEFINITIONS, 
-    search_papers,
-    get_paper_details
-)
-
-load_dotenv()
-
-client = OpenAI(
-    api_key=os.getenv("GROQ_API_KEY"),
-    base_url="https://api.groq.com/openai/v1"
-)
-model = os.getenv("GROQ_MODEL")
+from openai import OpenAI, APIError
+from agent import Agent
+from tools import build_tool_registry
 
 SYSTEM_PROMPT = """
-You are an AI research assistant.
+You are an AI research assistant working with a demo
+scholarly-paper database.
 
-Use search_papers when searching for papers.
-Use get_paper_details when detailed information
-about a specific paper is requested.
+Instructions:
 
-Only report information returned by the tools.
-Do not invent papers or paper details.
-
-Clearly indicate that the database is a demo dataset.
-If the requested information is unavailable,
-explain the limitation to the user.
+- Use search_papers to find papers by research topic
+  or title keyword.
+- Use get_paper_details to retrieve authors, abstracts
+  and detailed metadata when a paper ID is known.
+- If the task requires detailed information about
+  multiple papers, retrieve details for every relevant
+  paper before answering.
+- Use tool results as the source of truth.
+- Do not invent papers, authors or abstracts.
+- If a tool fails, consider whether the error can be
+  resolved using another valid tool call.
+- Do not repeat unsuccessful actions indefinitely.
+- If information is unavailable, explain the limitation.
+- Clearly indicate that this is a demo dataset.
+- Respond in the user's language.
 """
 
-user_query = input("You: ")
+def main():
+    load_dotenv()
 
-messages = [
-    {"role": "user", "content": user_query}
-]
+    client = OpenAI(
+        api_key=os.getenv("GROQ_API_KEY"),
+        base_url="https://api.groq.com/openai/v1"
+    )
+    model = os.getenv("GROQ_MODEL")
 
-# Step 1. Ask the LLM what to do.
-response = client.responses.create(
-    model=model,
-    instructions=SYSTEM_PROMPT,
-    input=messages,
-    tools=TOOL_DEFINITIONS
-)
+    registry = build_tool_registry()
 
-# Step 2. Preserve model output items.
-messages.extend(response.output)
-
-# Step 3. Detect and extract tool calls.
-tool_called = False
-
-for item in response.output:
-    if item.type != "function_call":
-        continue 
-
-    tool_called = True
-
-    print(f"\n[Tool Call] {item.name}")
-    print(f"[Arguments] {item.arguments}")
-
-    try:
-        arguments = json.loads(item.arguments)
-
-        if not isinstance(arguments, dict):
-            raise ValueError("Invalid arguments")
-
-        # Execute the search_papers tool
-        if item.name == "search_papers":
-            query = arguments.get("query")
-
-            if set(arguments) != {"query"}:
-                raise ValueError("Expected only the query argument")
-
-            if not isinstance(query, str):
-                raise ValueError("Query must be a string")
-
-            result = search_papers(query=query)
-
-        # Execute the get_paper_details tool
-        elif item.name == "get_paper_details":
-            paper_id = arguments.get("paper_id")
-
-            if set(arguments) != {"paper_id"}:
-                raise ValueError("Expected only the paper_id argument")
-
-            if not isinstance(paper_id, str):
-                raise ValueError("Paper ID must be a string")
-
-            result = get_paper_details(paper_id=paper_id)
-
-        # Handle unknown tools
-        else:
-            raise ValueError(f"Unknown tool: {item.name}")
-
-        # Create a successful observation
-        observation = {
-            "success": True,
-            "data": result
-        }
-        
-    except (ValueError, TypeError) as error: 
-        # Create a error observation
-        observation = {
-            "success": False,
-            "error": str(error)
-        }
-
-    print(f"[Observation] {json.dumps(observation, ensure_ascii=False, indent=2)}")
-
-    # Step 4. Return the tool result to the LLM
-    messages.append({
-        "type": "function_call_output",
-        "call_id": item.call_id,
-        "output": json.dumps(observation, ensure_ascii=False)
-    })
-
-# Step 5. Generate the final answer.
-if tool_called:
-    response = client.responses.create(
+    agent = Agent(
+        client=client,
         model=model,
-        instructions=SYSTEM_PROMPT,
-        input=messages
+        registry=registry,
+        system_prompt=SYSTEM_PROMPT,
+        max_steps=8
     )
 
-print(f"\nAssistant: {response.output_text}")
+    user_query = input("You: ")
+
+    try:
+        answer = agent.run(user_query)
+        print(f"\nAssistant: {answer}")
+
+    except ValueError as e:
+        print(f"\n[Input or Configuration Error] {e}")
+
+    except APIError as e:
+        print(f"\n[LLM API Error] {e}")
+
+if __name__ == "__main__":
+    main()
