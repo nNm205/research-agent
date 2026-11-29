@@ -4,7 +4,11 @@ from dotenv import load_dotenv
 
 from openai import OpenAI
 
-from tools import TOOL_DEFINITIONS, search_papers
+from tools import (
+    TOOL_DEFINITIONS, 
+    search_papers,
+    get_paper_details
+)
 
 load_dotenv()
 
@@ -16,10 +20,17 @@ model = os.getenv("GROQ_MODEL")
 
 SYSTEM_PROMPT = """
 You are an AI research assistant.
-Use the available tools to find papers.
-Only report papers returned by the tools.
+
+Use search_papers when searching for papers.
+Use get_paper_details when detailed information
+about a specific paper is requested.
+
+Only report information returned by the tools.
+Do not invent papers or paper details.
+
 Clearly indicate that the database is a demo dataset.
-Do not invent papers.
+If the requested information is unavailable,
+explain the limitation to the user.
 """
 
 user_query = input("You: ")
@@ -54,31 +65,51 @@ for item in response.output:
     try:
         arguments = json.loads(item.arguments)
 
-        if item.name != "search_papers":
-            raise ValueError("Unknown tool")
-
         if not isinstance(arguments, dict):
             raise ValueError("Invalid arguments")
 
-        query = arguments.get("query")
+        # Execute the search_papers tool
+        if item.name == "search_papers":
+            query = arguments.get("query")
 
-        if not isinstance(query, str):
-            raise ValueError("Query must be a string")
+            if set(arguments) != {"query"}:
+                raise ValueError("Expected only the query argument")
 
-        result = search_papers(query=query)
+            if not isinstance(query, str):
+                raise ValueError("Query must be a string")
 
+            result = search_papers(query=query)
+
+        # Execute the get_paper_details tool
+        elif item.name == "get_paper_details":
+            paper_id = arguments.get("paper_id")
+
+            if set(arguments) != {"paper_id"}:
+                raise ValueError("Expected only the paper_id argument")
+
+            if not isinstance(paper_id, str):
+                raise ValueError("Paper ID must be a string")
+
+            result = get_paper_details(paper_id=paper_id)
+
+        # Handle unknown tools
+        else:
+            raise ValueError(f"Unknown tool: {item.name}")
+
+        # Create a successful observation
         observation = {
             "success": True,
             "data": result
         }
         
     except (ValueError, TypeError) as error: 
+        # Create a error observation
         observation = {
             "success": False,
             "error": str(error)
         }
 
-    print(f"[Observation] {observation}")
+    print(f"[Observation] {json.dumps(observation, ensure_ascii=False, indent=2)}")
 
     # Step 4. Return the tool result to the LLM
     messages.append({
