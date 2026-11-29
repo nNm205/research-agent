@@ -10,7 +10,8 @@ def test_get_tool_definitions():
 
     assert names == {
         "search_papers",
-        "get_paper_details"
+        "get_paper_details",
+        "list_papers_by_year"
     }
 
 
@@ -88,3 +89,52 @@ def test_tool_execution_error():
 
     assert result["success"] is False
     assert result["error_type"] == "tool_error"
+
+def test_execute_list_papers_by_year():
+    registry = build_tool_registry()
+    result = registry.execute(
+        "list_papers_by_year",
+        '{"year": 2025}'
+    )
+
+    assert result["success"] is True
+
+    ids = {
+        paper["id"]
+        for paper in result["data"]
+    }
+
+    assert ids == {"P001", "P002"}
+
+
+def test_list_papers_invalid_year_type():
+    registry = build_tool_registry()
+    result = registry.execute(
+        "list_papers_by_year",
+        '{"year": "2025"}'
+    )
+
+    assert result["success"] is False
+    assert result["error_type"] == "validation_error"
+
+
+def test_list_papers_missing_year():
+    registry = build_tool_registry()
+    result = registry.execute(
+        "list_papers_by_year",
+        '{}'
+    )
+
+    assert result["success"] is False
+    assert result["error_type"] == "validation_error"
+
+
+def test_list_papers_by_year_empty_result():
+    registry = build_tool_registry()
+    result = registry.execute(
+        "list_papers_by_year",
+        '{"year": 1900}'
+    )
+
+    assert result["success"] is True
+    assert result["data"] == []
