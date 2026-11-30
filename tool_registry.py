@@ -2,6 +2,15 @@ from dataclasses import dataclass
 from typing import Any, Callable
 from pydantic import BaseModel, ValidationError
 
+class ToolExecutionError(Exception):
+    def __init__(
+        self,
+        error_type: str,
+        message: str
+    ):
+        super().__init__(message)
+        self.error_type = error_type
+
 @dataclass
 class Tool:
     name: str
@@ -75,10 +84,17 @@ class ToolRegistry:
                 "error": str(e)
             }
 
+        except ToolExecutionError as e:
+            return {
+                "success": False,
+                "error_type": e.error_type,
+                "error": str(e)
+            } 
+
         except ValueError as e:
             return {
                 "success": False,
                 "error_type": "tool_error",
                 "error": str(e)
-            } 
+            }
         
