@@ -1,7 +1,13 @@
 import re
 import requests
 import time
+from datetime import datetime, timezone
 import xml.etree.ElementTree as ET
+from pydantic import ValidationError
+from models.paper import (
+    Paper,
+    ARXIV_ID_PATTERN
+)
 
 class ArxivResponseError(RuntimeError):
     pass
@@ -19,11 +25,7 @@ class ArxivClient:
             "http://a9.com/-/spec/opensearch/1.1/"
         )
     }
-    PAPER_ID_PATTERN = re.compile(
-        r"(?:\d{4}\.\d{4,5}|"
-        r"[a-zA-Z][a-zA-Z0-9.-]*/\d{7})"
-        r"(?:v[1-9]\d*)?"
-    )
+    PAPER_ID_PATTERN = ARXIV_ID_PATTERN
 
     def __init__(
         self,
@@ -124,7 +126,7 @@ class ArxivClient:
     def _parse_papers(
         self, 
         xml_content: bytes
-    ) -> list[dict]:
+    ) -> list[Paper]:
         try:
             root = ET.fromstring(xml_content)
         except ET.ParseError as e:
@@ -138,6 +140,8 @@ class ArxivClient:
             raise ArxivResponseError("Expected an Atom feed")
 
         papers = []
+
+        retrieved_at = datetime.now(timezone.utc)
 
         for entry in root.findall("atom:entry", namespaces=self.NAMESPACES):
             entry_id = entry.findtext("atom:id", default="", namespaces=self.NAMESPACES).strip()
@@ -181,19 +185,26 @@ class ArxivClient:
             )
             doi = entry.findtext("arxiv:doi", default=None, namespaces=self.NAMESPACES)
 
-            paper = {
-                "id": paper_id,
-                "source": "arxiv",
-                "title": self._normalize_text(title),
-                "authors": authors,
-                "abstract": self._normalize_text(abstract),
-                "published": published,
-                "updated": updated,
-                "categories": categories,
-                "url": entry_id,
-                "pdf_url": pdf_url,
-                "doi": doi
-            }
+            try:
+                paper = Paper(
+                    id=paper_id,
+                    source="arxiv",
+                    title=title,
+                    authors=authors,
+                    abstract=abstract,
+                    published=published,
+                    updated=updated,
+                    categories=categories,
+                    url=entry_id,
+                    pdf_url=pdf_url,
+                    doi=doi,
+                    retrieved_at=retrieved_at
+                )
+
+            except ValidationError as e:
+                raise ArxivResponseError(
+                    f"Invalid metadata for paper '{paper_id}'"
+                ) from e
 
             papers.append(paper)
 
@@ -210,7 +221,7 @@ class ArxivClient:
         start: int = 0,
         sort_by: str = "relevance",
         sort_order: str = "descending"
-    ) -> list[dict]:
+    ) -> list[Paper]:
         if not query.strip():
             raise ValueError("Query must not be empty")
 
@@ -237,7 +248,7 @@ class ArxivClient:
         xml_content = self._request(params)
         return self._parse_papers(xml_content)
 
-    def get_paper(self, paper_id: str) -> dict:
+    def get_paper(self, paper_id: str) -> Paper:
         paper_id = paper_id.strip()
 
         if not self._is_valid_paper_id(paper_id):
@@ -254,12 +265,12 @@ class ArxivClient:
         if not papers:
             raise PaperNotFoundError(f"Paper '{paper_id}' not found")
 
-        paper = papers[0]
-
         if len(papers) != 1:
             raise ArxivResponseError("Expected exactly one paper")
 
-        if not self._matches_paper_id(paper_id, paper["id"]):
+        paper = papers[0]
+
+        if not self._matches_paper_id(paper_id, paper.id):
             raise ArxivResponseError(
                 "Returned paper ID does not match requested ID"
             )

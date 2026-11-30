@@ -1,13 +1,16 @@
 import pytest
 import requests
-
+from datetime import datetime
 from unittest.mock import Mock
+from pydantic import ValidationError
 
 from clients.arxiv_client import (
     ArxivClient,
     ArxivResponseError,
     PaperNotFoundError
 )
+
+from models.paper import Paper
 
 # ================================================================
 # Mock Data
@@ -94,13 +97,18 @@ def test_search_papers(client):
 
     paper = papers[0]
 
-    assert paper["id"] == "2501.12345v1"
-    assert paper["source"] == "arxiv"
-    assert paper["title"] == "Demo AI Agent Paper"
-    assert paper["authors"] == ["Author A", "Author B"]
-    assert paper["abstract"] == "This paper studies autonomous AI agents."
-    assert paper["categories"] == ["cs.AI"]
-    assert paper["doi"] is None
+    assert isinstance(paper, Paper)
+    assert paper.id == "2501.12345v1"
+    assert paper.source == "arxiv"
+    assert paper.title == "Demo AI Agent Paper"
+    assert paper.authors == ["Author A", "Author B"]
+    assert paper.abstract == "This paper studies autonomous AI agents."
+    assert paper.categories == ["cs.AI"]
+    assert paper.doi is None
+    assert paper.canonical_id == "2501.12345"
+    assert paper.version == 1
+    assert isinstance(paper.retrieved_at, datetime)
+    assert paper.retrieved_at.tzinfo is not None
 
 def test_search_request_parameters(
     client,
@@ -129,7 +137,8 @@ def test_search_request_parameters(
 def test_get_paper(client, mock_session):
     paper = client.get_paper("2501.12345v1")
 
-    assert paper["id"] == "2501.12345v1"
+    assert isinstance(paper, Paper)
+    assert paper.id == "2501.12345v1"
 
     mock_session.get.assert_called_once_with(
         ArxivClient.BASE_URL,
@@ -144,7 +153,9 @@ def test_get_paper(client, mock_session):
 def test_get_paper_without_version(client):
     paper = client.get_paper("2501.12345")
 
-    assert paper["id"] == "2501.12345v1"
+    assert paper.id == "2501.12345v1"
+    assert paper.canonical_id == "2501.12345"
+    assert paper.version == 1
 
 def test_get_paper_version_mismatch(client):
     with pytest.raises(ArxivResponseError):
@@ -301,3 +312,20 @@ def test_owned_session_closed(monkeypatch):
         pass
 
     session.close.assert_called_once()
+
+def test_invalid_paper_metadata(
+    client,
+    mock_session
+):
+    mock_session.get.return_value.content = (
+        SAMPLE_XML.replace(
+            b"2025-01-20T00:00:00Z",
+            b"invalid-date",
+            1
+        )
+    )
+
+    with pytest.raises(ArxivResponseError) as exc_info:
+        client.search("AI agents")
+
+    assert isinstance(exc_info.value.__cause__, ValidationError)
