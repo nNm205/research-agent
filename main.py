@@ -1,4 +1,5 @@
 import os
+import logging
 from dotenv import load_dotenv
 
 from openai import OpenAI, APIError
@@ -49,13 +50,20 @@ real preprints from arXiv.
 
 ## Error handling
 
-- If a tool returns an invalid input error, correct the
-  arguments if possible.
-- If a request fails because of network errors or rate
-  limits, do not repeatedly call the same tool.
-- If information is unavailable, explain the limitation.
-- Return partial findings when appropriate, and clearly
-  indicate what could not be retrieved.
+- The arXiv API client already performs bounded
+  automatic retries for eligible transient failures.
+- Do not retry the same failed API operation after
+  a timeout, connection error, HTTP error, or
+  request error has been returned by the tool.
+- If the tool returns rate_limit or provider_cooldown,
+  stop making further arXiv requests in this task.
+- Correct invalid input arguments when appropriate.
+- An empty search result is not a network failure.
+  You may reformulate the search query if useful.
+- If some papers were retrieved successfully,
+  return partial findings and explicitly describe
+  what could not be retrieved.
+- Never invent missing information.
 
 ## Final response
 
@@ -65,6 +73,14 @@ real preprints from arXiv.
   publication dates.
 - Respond in the user's language.
 """
+
+logging.basicConfig(
+    level=logging.WARNING,
+    format=(
+        "%(asctime)s | %(levelname)s | "
+        "%(name)s | %(message)s"
+    )
+)
 
 def main():
     load_dotenv()
