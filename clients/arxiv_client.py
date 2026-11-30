@@ -1,6 +1,7 @@
 import re
 import requests
 import time
+import logging 
 from datetime import datetime, timezone
 import xml.etree.ElementTree as ET
 from pydantic import ValidationError
@@ -8,6 +9,15 @@ from models.paper import (
     Paper,
     ARXIV_ID_PATTERN
 )
+from clients.retry_policy import (
+    RetryPolicy,
+    get_http_status
+)
+
+logger = logging.getLogger(__name__)
+
+class ArxivCooldownError(RuntimeError):
+    pass
 
 class ArxivResponseError(RuntimeError):
     pass
@@ -18,6 +28,7 @@ class PaperNotFoundError(RuntimeError):
 class ArxivClient:
     BASE_URL = "https://export.arxiv.org/api/query"
     REQUEST_INTERVAL = 3.0
+    RATE_LIMIT_FALLBACK_INTERVAL = 6.0
     NAMESPACES = {
         "atom": "http://www.w3.org/2005/Atom",
         "arxiv": "http://arxiv.org/schemas/atom",
@@ -30,15 +41,22 @@ class ArxivClient:
     def __init__(
         self,
         timeout: tuple[float, float] = (5, 30),
-        session: requests.Session | None = None
+        session: requests.Session | None = None,
+        retry_policy: RetryPolicy | None = None
     ):
         self.timeout = timeout
+        self.retry_policy = (
+            retry_policy
+            if retry_policy is not None
+            else RetryPolicy()
+        )
         self._owns_session = session is None
         self.session = (
             session if session is not None
             else requests.Session()
         )
         self._last_request_finished_at = None
+        self._retry_not_before = None
 
     # ========================================================
     # Resource Management
@@ -62,15 +80,27 @@ class ArxivClient:
         if self._last_request_finished_at is None:
             return
 
-        elapsed = time.monotonic() - self._last_request_finished_at
-        remaining = 3.0 - elapsed
+        not_before = self._last_request_finished_at + self.REQUEST_INTERVAL
 
-        if remaining > 0:
-            time.sleep(remaining)
+        if self._retry_not_before is not None:
+            not_before = max(not_before, self._retry_not_before)
 
-    def _request(self, params: dict) -> bytes:
-        self._wait_for_request_slot()
+        remaining = not_before - time.monotonic()
 
+        if remaining <= 0:
+            return
+
+        if remaining > self.retry_policy.max_wait_seconds:
+            raise ArxivCooldownError(
+                f"arXiv cooldown requires another {remaining:.1f} seconds"
+            )
+
+        time.sleep(remaining)
+
+    def _request_once(
+        self,
+        params: dict
+    ) -> bytes:
         try:
             response = self.session.get(
                 self.BASE_URL,
@@ -90,6 +120,63 @@ class ArxivClient:
         
         finally:
             self._last_request_finished_at = time.monotonic()
+
+    def _request(self, params: dict) -> bytes:
+        policy = self.retry_policy
+
+        for attempt in range(1, policy.max_attempts + 1):
+            # Every HTTP attempt must respect request spacing and provider cooldown.
+            self._wait_for_request_slot()
+
+            try:
+                return self._request_once(params)
+
+            except requests.RequestException as e:
+                if not policy.is_retryable(e):
+                    raise
+
+                status_code = get_http_status(e)
+                retry_after = policy.retry_after(e) or 0.0
+                minimum_delay = max(self.REQUEST_INTERVAL, retry_after)
+
+                if status_code == 429:
+                    minimum_delay = max(minimum_delay, self.RATE_LIMIT_FALLBACK_INTERVAL)
+
+                jittered_backoff = policy.backoff(attempt)
+                delay = minimum_delay + jittered_backoff
+
+                # Preserve cooldown even if the retry budget is exhausted
+                self._retry_not_before = self._last_request_finished_at + delay
+
+                if attempt >= policy.max_attempts:
+                    logger.warning(
+                        "arXiv retry exhausted: attempt=%d/%d error=%s",
+                        attempt,
+                        policy.max_attempts,
+                        type(e).__name__
+                    )
+
+                    raise
+
+                if delay > policy.max_wait_seconds:
+                    logger.warning(
+                        "arXiv retry skipped: required_wait=%.2fs max_wait=%.2fs",
+                        delay,
+                        policy.max_wait_seconds
+                    )
+
+                    raise
+
+                logger.warning(
+                    "arxiv retry scheduled: attempt=%d/%d error=%s status=%s delay=%.2fs",
+                    attempt,
+                    policy.max_attempts,
+                    type(e).__name__,
+                    status_code,
+                    delay
+                )
+
+        raise RuntimeError("Unexpected retry loop termination")
 
     # ========================================================
     # Helper Methods
