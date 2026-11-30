@@ -4,7 +4,8 @@ from typing import Callable, TypeVar, Any
 from clients.arxiv_client import (
     ArxivClient,
     ArxivResponseError,
-    PaperNotFoundError
+    PaperNotFoundError,
+    ArxivCooldownError
 )
 from models.paper import Paper
 from schemas import (
@@ -34,7 +35,16 @@ class ArxivTools:
     ) -> T:
         try:
             return operation(**kwargs)
-        
+
+        except ArxivCooldownError as e:
+            raise ToolExecutionError(
+                error_type="provider_cooldown",
+                message=(
+                    "The arXiv API is temporarily in cooldown. "
+                    "Do not repeat arXiv requests immediately."
+                )
+            )
+
         except PaperNotFoundError as e:
             raise ToolExecutionError(
                 error_type="paper_not_found",

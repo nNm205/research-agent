@@ -6,7 +6,8 @@ from unittest.mock import Mock
 from clients.arxiv_client import (
     ArxivClient,
     ArxivResponseError,
-    PaperNotFoundError
+    PaperNotFoundError,
+    ArxivCooldownError
 )
 from models.paper import Paper
 from arxiv_tools import (
@@ -295,4 +296,18 @@ def test_invalid_paper_id_observation(
 
     assert result["success"] is False
     assert result["error_type"] == "tool_error"
+
+def test_provider_cooldown_observation(
+    registry,
+    mock_client
+):
+    mock_client.search.side_effect = ArxivCooldownError("Cooldown is active")
+    result = registry.execute(
+        "search_arxiv_papers",
+        '{"query":"AI agents","max_results":3}'
+    )
+
+    assert result["success"] is False
+    assert result["error_type"] == "provider_cooldown"
+    mock_client.search.assert_called_once()
 
