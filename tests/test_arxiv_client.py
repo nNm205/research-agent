@@ -7,8 +7,11 @@ from pydantic import ValidationError
 from clients.arxiv_client import (
     ArxivClient,
     ArxivResponseError,
-    PaperNotFoundError
+    PaperNotFoundError,
+    ArxivCooldownError
 )
+
+from clients.retry_policy import RetryPolicy
 
 from models.paper import Paper
 
@@ -85,7 +88,10 @@ def mock_session():
 
 @pytest.fixture
 def client(mock_session):
-    return ArxivClient(session=mock_session)
+    return ArxivClient(
+        session=mock_session,
+        retry_policy=RetryPolicy(max_attempts=1)
+    )
 
 def test_search_papers(client):
     papers = client.search(
@@ -329,3 +335,240 @@ def test_invalid_paper_metadata(
         client.search("AI agents")
 
     assert isinstance(exc_info.value.__cause__, ValidationError)
+
+class FakeClock:
+    def __init__(self):
+        self.now = 100.0
+        self.sleeps = []
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.sleeps.append(seconds)
+        self.now += seconds
+
+@pytest.fixture
+def fake_clock(monkeypatch):
+    clock = FakeClock()
+    monkeypatch.setattr("clients.arxiv_client.time", clock)
+
+    return clock
+
+
+@pytest.fixture
+def retry_client(
+    mock_session,
+    fake_clock,
+    monkeypatch
+):
+    # Always return the upper bound so
+    # retry delays are deterministic.
+    monkeypatch.setattr(
+        "clients.retry_policy.random.uniform",
+        lambda lower, upper: upper
+    )
+
+    return ArxivClient(
+        session=mock_session,
+        retry_policy=RetryPolicy(
+            max_attempts=3,
+            base_delay=2.0,
+            max_backoff=16.0,
+            max_wait_seconds=30.0
+        )
+    )
+
+def test_retry_recovers_from_timeout(
+    retry_client,
+    mock_session,
+    fake_clock
+):
+    success_response = mock_session.get.return_value
+    mock_session.get.side_effect = [
+        requests.Timeout("Temporary timeout"),
+        success_response
+    ]
+    papers = retry_client.search("AI agents")
+
+    assert len(papers) == 1
+    assert mock_session.get.call_count == 2
+    assert fake_clock.sleeps == [5.0]
+
+def test_retry_recovers_on_third_attempt(
+    retry_client,
+    mock_session,
+    fake_clock
+):
+    success_response = mock_session.get.return_value
+    mock_session.get.side_effect = [
+        requests.Timeout("First failure"),
+        requests.ConnectionError("Second failure"),
+        success_response
+    ]
+    papers = retry_client.search("AI agents")
+
+    assert len(papers) == 1
+    assert mock_session.get.call_count == 3
+    assert fake_clock.sleeps == [5.0, 7.0]
+
+def test_retry_budget_exhausted(
+    retry_client,
+    mock_session,
+    fake_clock
+):
+    mock_session.get.side_effect = requests.Timeout("Persistent timeout")
+    with pytest.raises(requests.Timeout):
+        retry_client.search("AI agents")
+
+    assert mock_session.get.call_count == 3
+    assert fake_clock.sleeps == [5.0, 7.0]
+
+def make_http_response(
+    status_code: int,
+    retry_after: str | None = None
+):
+    response = requests.Response()
+    response.status_code = status_code
+
+    if retry_after is not None:
+        response.headers["Retry-After"] = retry_after
+
+    return response
+
+def test_retry_recovers_from_http_503(
+    retry_client,
+    mock_session,
+    fake_clock
+):
+    success_response = mock_session.get.return_value
+    mock_session.get.side_effect = [
+        make_http_response(503),
+        success_response
+    ]
+    papers = retry_client.search("AI agents")
+
+    assert len(papers) == 1
+    assert mock_session.get.call_count == 2
+    assert fake_clock.sleeps == [5.0]
+
+@pytest.mark.parametrize(
+    "status_code",
+    [400, 401, 403, 404]
+)
+def test_no_retry_for_permanent_http_error(
+    retry_client,
+    mock_session,
+    fake_clock,
+    status_code
+):
+    mock_session.get.return_value = make_http_response(status_code)
+    with pytest.raises(requests.HTTPError):
+        retry_client.search("AI agents")
+
+    assert mock_session.get.call_count == 1
+    assert fake_clock.sleeps == []
+
+def test_no_retry_for_ssl_error(
+    retry_client,
+    mock_session,
+    fake_clock
+):
+    mock_session.get.side_effect = (
+        requests.exceptions.SSLError(
+            "Certificate verification failed"
+        )
+    )
+    with pytest.raises(requests.exceptions.SSLError):
+        retry_client.search("AI agents")
+
+    assert mock_session.get.call_count == 1
+    assert fake_clock.sleeps == []
+
+def test_retry_respects_retry_after(
+    retry_client,
+    mock_session,
+    fake_clock
+):
+    success_response = mock_session.get.return_value
+    mock_session.get.side_effect = [
+        make_http_response(429, retry_after="10"),
+        success_response
+    ]
+    papers = retry_client.search("AI agents")
+
+    assert len(papers) == 1
+    assert mock_session.get.call_count == 2
+    assert fake_clock.sleeps == [12.0]
+
+def test_rate_limit_fallback_delay(
+    retry_client,
+    mock_session,
+    fake_clock
+):
+    success_response = mock_session.get.return_value
+    mock_session.get.side_effect = [
+        make_http_response(429),
+        success_response
+    ]
+    papers = retry_client.search("AI agents")
+
+    assert len(papers) == 1
+    assert fake_clock.sleeps == [8.0]
+
+def test_retry_after_exceeds_wait_budget(
+    retry_client,
+    mock_session,
+    fake_clock
+):
+    mock_session.get.return_value = (
+        make_http_response(429, retry_after="120")
+    )
+
+    with pytest.raises(requests.HTTPError):
+        retry_client.search("AI agents")
+
+    assert mock_session.get.call_count == 1
+    assert fake_clock.sleeps == []
+
+def test_cooldown_is_preserved_across_calls(
+    retry_client,
+    mock_session,
+    fake_clock
+):
+    success_response = mock_session.get.return_value
+    mock_session.get.return_value = (
+        make_http_response(429, retry_after="120")
+    )
+
+    with pytest.raises(requests.HTTPError):
+        retry_client.search("AI agents")
+
+    # A different query must still respect
+    # the previous server cooldown.
+    with pytest.raises(ArxivCooldownError):
+        retry_client.search("machine translation")
+
+    assert mock_session.get.call_count == 1
+    assert fake_clock.sleeps == []
+
+    # Simulate the cooldown expiring.
+    fake_clock.now += 122.0
+    mock_session.get.return_value = success_response
+    papers = retry_client.search("machine translation")
+
+    assert len(papers) == 1
+    assert mock_session.get.call_count == 2
+
+def test_invalid_xml_is_not_retried(
+    retry_client,
+    mock_session,
+    fake_clock
+):
+    mock_session.get.return_value.content = b"<invalid xml"
+    with pytest.raises(ArxivResponseError):
+        retry_client.search("AI agents")
+
+    assert mock_session.get.call_count == 1
+    assert fake_clock.sleeps == []
+
